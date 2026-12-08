@@ -1,0 +1,567 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3f4281d..dda75b0 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -364,6 +364,8 @@ elseif(ANDROID)
+     # java.net.HttpURLConnection through JNI (android/app/src/main/java/org/opend2k/HttpBridge.java).
+     target_sources(d2k_frontend PRIVATE src/platform/http_client_android.cpp)
+     target_compile_definitions(d2k_frontend PRIVATE D2K_HTTP_HAVE_NATIVE=1)
++    # ACTION_OPEN_DOCUMENT_TREE folder picker (org.opend2k.FolderBridge).
++    target_sources(d2k_frontend PRIVATE src/platform/folder_picker_android.cpp)
+ elseif(WIN32)
+     target_sources(d2k_frontend PRIVATE src/platform/http_client_win.cpp)
+     target_compile_definitions(d2k_frontend PRIVATE D2K_HTTP_HAVE_NATIVE=1)
+diff --git a/android/app/src/main/java/org/opend2k/FolderBridge.java b/android/app/src/main/java/org/opend2k/FolderBridge.java
+new file mode 100644
+index 0000000..65bf696
+--- /dev/null
++++ b/android/app/src/main/java/org/opend2k/FolderBridge.java
+@@ -0,0 +1,117 @@
++package org.opend2k;
++
++import android.app.Activity;
++import android.content.Context;
++import android.content.Intent;
++import android.net.Uri;
++import android.os.Build;
++import android.provider.DocumentsContract;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++
++/**
++ * Folder picker for Android (OpenD2K data page). SDL's SDL_ShowOpenFolderDialog is unsupported on
++ * Android, so we use ACTION_OPEN_DOCUMENT_TREE and copy the picked tree into the app's files dir.
++ */
++public final class FolderBridge {
++    private static final int REQUEST_CODE = 4242;
++    private static native void nativeOnFolder(long ctx, String path, String error);
++    private static native void nativeOnFolderProgress(long ctx, long done, long total, String current);
++
++    private static Activity activity = null;
++    private static long pendingCtx = 0;
++    private static String pendingDest = null;
++
++    /** Called from JNI on the UI thread. */
++    public static void pick(final Activity act, final long ctx, final String destDir) {
++        activity = act;
++        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++            try { intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, Uri.parse("/storage/emulated/0")); } catch (Exception ignored) {}
++        }
++        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
++        try {
++            act.startActivityForResult(intent, REQUEST_CODE);
++            pendingCtx = ctx; pendingDest = destDir;
++        } catch (Exception e) {
++            nativeOnFolder(ctx, "", "no file manager: " + e.getMessage());
++        }
++    }
++
++    /** Forwarded from SDLActivity.onActivityResult; true when handled. */
++    public static boolean onActivityResult(int requestCode, int resultCode, Intent data) {
++        if (requestCode != REQUEST_CODE) return false;
++        final long ctx = pendingCtx; final String dest = pendingDest;
++        pendingCtx = 0; pendingDest = null;
++        if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
++            nativeOnFolder(ctx, "", "cancelled"); return true;
++        }
++        final Uri tree = data.getData();
++        try { activity.getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception ignored) {}
++        final Context app = activity.getApplicationContext();
++        new Thread(() -> {
++            try {
++                String out = copyTree(app, tree, dest, ctx);
++                nativeOnFolder(ctx, out, "");
++            } catch (Exception e) {
++                nativeOnFolder(ctx, "", e.getClass().getSimpleName() + ": " + e.getMessage());
++            }
++        }, "opend2k-folder-copy").start();
++        return true;
++    }
++
++    private static String copyTree(Context ctx, Uri treeUri, String destDir, long nativeCtx) throws IOException {
++        String rootName = displayName(ctx, treeUri);
++        if (rootName == null || rootName.isEmpty()) rootName = "PickedData";
++        File dest = new File(destDir, rootName);
++        if (!dest.exists() && !dest.mkdirs()) throw new IOException("cannot create " + dest);
++        long[] counter = new long[]{0};
++        copyNode(ctx, treeUri, dest, nativeCtx, counter);
++        if (new File(dest, "data").isDirectory()) return dest.getAbsolutePath();
++        File[] kids = dest.listFiles();
++        if (kids != null) for (File k : kids) if (k.isDirectory() && new File(k, "data").isDirectory()) return k.getAbsolutePath();
++        throw new IOException("no Dune 2000/data folder in the picked folder");
++    }
++
++    private static void copyNode(Context ctx, Uri dirUri, File outDir, long nativeCtx, long[] counter) throws IOException {
++        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(dirUri, DocumentsContract.getTreeDocumentId(dirUri));
++        android.database.Cursor c = ctx.getContentResolver().query(childrenUri,
++                new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,
++                             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
++                             DocumentsContract.Document.COLUMN_MIME_TYPE,
++                             DocumentsContract.Document.COLUMN_SIZE}, null, null, null);
++        if (c == null) throw new IOException("cannot list picked folder");
++        try {
++            while (c.moveToNext()) {
++                String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
++                long size = c.getLong(3);
++                if (name == null || name.equals(".") || name.equals("..")) continue;
++                Uri child = DocumentsContract.buildDocumentUriUsingTree(dirUri, id);
++                File target = new File(outDir, name);
++                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
++                    if (!target.exists() && !target.mkdirs()) throw new IOException("cannot create " + target);
++                    copyNode(ctx, child, target, nativeCtx, counter);
++                } else copyFile(ctx, child, target, nativeCtx, counter, size);
++            }
++        } finally { c.close(); }
++    }
++
++    private static void copyFile(Context ctx, Uri src, File dst, long nativeCtx, long[] counter, long size) throws IOException {
++        try (InputStream in = ctx.getContentResolver().openInputStream(src); OutputStream os = new FileOutputStream(dst)) {
++            if (in == null) throw new IOException("cannot read " + src);
++            byte[] buf = new byte[256 * 1024]; int n;
++            while ((n = in.read(buf)) > 0) { os.write(buf, 0, n); counter[0] += n; nativeOnFolderProgress(nativeCtx, counter[0], size > 0 ? size : counter[0], dst.getName()); }
++        }
++    }
++
++    private static String displayName(Context ctx, Uri uri) {
++        android.database.Cursor c = ctx.getContentResolver().query(uri,
++                new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null);
++        if (c == null) return null;
++        try { return c.moveToFirst() ? c.getString(0) : null; } finally { c.close(); }
++    }
++}
+diff --git a/src/platform/folder_picker.hpp b/src/platform/folder_picker.hpp
+new file mode 100644
+index 0000000..66c78ea
+--- /dev/null
++++ b/src/platform/folder_picker.hpp
+@@ -0,0 +1,16 @@
++#pragma once
++// Android "choose game-data folder" picker via ACTION_OPEN_DOCUMENT_TREE (org.opend2k.FolderBridge).
++#if __cplusplus >= 201703L
++#include <string>
++#endif
++
++namespace d2k::platform::folderpicker {
++
++bool available();
++void pick(const std::string& destDir);
++bool done();
++struct Result { bool ok; std::string path; std::string error; };
++Result consume();
++float progress();
++
++}  // namespace d2k::platform::folderpicker
+diff --git a/src/platform/folder_picker_android.cpp b/src/platform/folder_picker_android.cpp
+new file mode 100644
+index 0000000..153bd3c
+--- /dev/null
++++ b/src/platform/folder_picker_android.cpp
+@@ -0,0 +1,98 @@
++// Android folder picker JNI bridge: org.opend2k.FolderBridge uses ACTION_OPEN_DOCUMENT_TREE to
++// copy a picked "Dune 2000" folder into the app's files dir; results arrive through the callbacks.
++#include "platform/folder_picker.hpp"
++
++#include <SDL3/SDL.h>
++#include <jni.h>
++
++#include <atomic>
++#include <cstdint>
++#include <string>
++
++namespace d2k::platform::folderpicker {
++
++namespace {
++
++struct Pending {
++    std::atomic<bool> done{false};
++    bool ok = false;
++    std::string path, error;
++    std::atomic<float> progress{0.f};
++};
++
++std::atomic<Pending*> gPending{nullptr};
++
++jclass bridgeClass(JNIEnv* env) {
++    static jclass cls = nullptr;
++    if (cls) return cls;
++    jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
++    if (!activity) return nullptr;
++    jclass actCls = env->GetObjectClass(activity);
++    jmethodID getLoader = env->GetMethodID(actCls, "getClassLoader", "()Ljava/lang/ClassLoader;");
++    jobject loader = getLoader ? env->CallObjectMethod(activity, getLoader) : nullptr;
++    jclass loaderCls = env->FindClass("java/lang/ClassLoader");
++    jmethodID loadClass = env->GetMethodID(loaderCls, "loadClass", "(Ljava/lang/String;)Ljava/lang/Class;");
++    jstring name = env->NewStringUTF("org.opend2k.FolderBridge");
++    jobject c = loader && loadClass ? env->CallObjectMethod(loader, loadClass, name) : nullptr;
++    if (env->ExceptionCheck()) { env->ExceptionClear(); c = nullptr; }
++    if (c) cls = static_cast<jclass>(env->NewGlobalRef(c));
++    env->DeleteLocalRef(name);
++    if (c) env->DeleteLocalRef(c);
++    if (loader) env->DeleteLocalRef(loader);
++    env->DeleteLocalRef(loaderCls); env->DeleteLocalRef(actCls); env->DeleteLocalRef(activity);
++    return cls;
++}
++
++}  // namespace
++
++bool available() {
++    JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
++    return env && bridgeClass(env) != nullptr;
++}
++
++void pick(const std::string& destDir) {
++    if (gPending.load()) return;
++    JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
++    jclass cls = env ? bridgeClass(env) : nullptr;
++    jmethodID m = cls ? env->GetStaticMethodID(cls, "pick", "(Landroid/app/Activity;JLjava/lang/String;)V") : nullptr;
++    if (!m) { if (env && env->ExceptionCheck()) env->ExceptionClear(); return; }
++    auto* p = new Pending();
++    gPending.store(p);
++    jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
++    jstring dest = env->NewStringUTF(destDir.c_str());
++    env->CallStaticVoidMethod(cls, m, activity, jlong(reinterpret_cast<std::intptr_t>(p)), dest);
++    if (env->ExceptionCheck()) { env->ExceptionClear(); p->error = "folder picker exception"; p->done.store(true); }
++    env->DeleteLocalRef(dest);
++    if (activity) env->DeleteLocalRef(activity);
++}
++
++bool done() { Pending* p = gPending.load(); return p && p->done.load(); }
++float progress() { Pending* p = gPending.load(); return p ? p->progress.load() : 0.f; }
++
++Result consume() {
++    Pending* p = gPending.exchange(nullptr);
++    if (!p) return {false, "", "no picker result"};
++    Result r{p->ok, p->path, p->error};
++    delete p;
++    return r;
++}
++
++}  // namespace d2k::platform::folderpicker
++
++extern "C" {
++
++JNIEXPORT void JNICALL Java_org_opend2k_FolderBridge_nativeOnFolder(JNIEnv* env, jclass, jlong ctx, jstring path, jstring error) {
++    auto* p = reinterpret_cast<d2k::platform::folderpicker::Pending*>(static_cast<std::intptr_t>(ctx));
++    if (!p) return;
++    if (path) { const char* s = env->GetStringUTFChars(path, nullptr); if (s) p->path = s; env->ReleaseStringUTFChars(path, s); }
++    if (error) { const char* s = env->GetStringUTFChars(error, nullptr); if (s) p->error = s; env->ReleaseStringUTFChars(error, s); }
++    p->ok = p->error.empty() && !p->path.empty();
++    p->done.store(true);
++}
++
++JNIEXPORT void JNICALL Java_org_opend2k_FolderBridge_nativeOnFolderProgress(JNIEnv* env, jclass, jlong ctx, jlong done, jlong total, jstring) {
++    auto* p = reinterpret_cast<d2k::platform::folderpicker::Pending*>(static_cast<std::intptr_t>(ctx));
++    if (p && total > 0) p->progress.store(float(done) / float(total));
++}
++
++}  // extern "C"
+diff --git a/src/platform/menu.cpp b/src/platform/menu.cpp
+index 0d38bf5..32a3df0 100644
+--- a/src/platform/menu.cpp
++++ b/src/platform/menu.cpp
+@@ -1,6 +1,9 @@
+ #include "platform/menu.hpp"
+ 
+ #include "platform/cd_import.hpp"
++#if defined(__ANDROID__)
++#include "platform/folder_picker.hpp"
++#endif
+ #include "net/discovery.hpp"
+ #include "platform/net_game.hpp"
+ #include "platform/platform_info.hpp"
+@@ -1459,7 +1462,7 @@ MenuResult Menu::pageOptions() {
+     }
+     // The rows scroll inside the panel (Back stays below it): wheel, scroll bar, keyboard focus.
+     const int tab = optionsTab_;
+-    const int tabRows = tab == 0 ? kLanguageOptionRows + 4 + kGeneralGameRows : tab == 1 ? kControlsOptionRows : kRulesOptionRows;
++    const int tabRows = tab == 0 ? kLanguageOptionRows + 5 + kGeneralGameRows : tab == 1 ? kControlsOptionRows : kRulesOptionRows;
+     const float contentH = std::max(2 + tabRows * (h + gap) + 4 + (tab == 0 ? 2 * (h + gap) + 30 + 22 + 4 + (kTouchPlatform ? 0 : 8 + 30 + 22 + 4) : 0),
+                                     optionsListH_);
+     float y = (ui_.beginScroll(view, optionsScroll_, contentH * sy, std::max(4.f, 5 * sy)) - oy) / sy + 2;
+@@ -1469,6 +1472,14 @@ MenuResult Menu::pageOptions() {
+             const float langY = y;
+             y += languageOptionRows(ui_, settings_, [&](int i) { return R(x, langY + i * (h + gap), w, h); }) * (h + gap);
+         }
++        {
++            const bool zh = settings_.language == "zh" || settings_.language.rfind("zh-", 0) == 0;
++            if (ui_.choice(R(x, y, w, h), tr("Chinese UI"), zh ? 1 : 0, {tr("Off"), tr("On")})) {
++                settings_.language = zh ? "en" : "zh";
++                settings_.languageText = settings_.languageVoices = settings_.languageMovies = "";
++            }
++        }
++        y += h + gap;
+         {
+             // Cutscenes (Off / On / On + the intro at startup).
+             int cut = !settings_.cutscenes ? 0 : settings_.introOnStartup ? 2 : 1;
+@@ -1709,6 +1720,14 @@ MenuResult Menu::pageGraphics() {
+ }
+ 
+ void Menu::requestFolder() {
++#if defined(__ANDROID__)
++    // SDL's SDL_ShowOpenFolderDialog is unsupported on Android; use ACTION_OPEN_DOCUMENT_TREE via JNI.
++    if (folderpicker::available()) {
++        { std::lock_guard lock(folderMutex_); if (folderPending_) return; folderPending_ = true; }
++        folderpicker::pick(documentsDir());
++        return;
++    }
++#endif
+     {
+         std::lock_guard lock(folderMutex_);
+         if (folderPending_) return;
+@@ -1848,6 +1867,10 @@ void Menu::documentsSection(float& y, float cx, float w, float s, float bw, floa
+     }
+     if constexpr (kAndroid) {
+         y += 4 * s;
++        // Let the player point OpenD2K straight at an already-unpacked "Dune 2000" game folder
++        // (e.g. one prepared on the device or copied over USB) instead of unpacking the installer.
++        if (ui_.button({cx - bw / 2, y, bw, bh}, tr("Choose folder (game data)..."), ButtonStyle::Primary)) requestFolder();
++        y += bh + 8 * s;
+         if (ui_.button({cx - bw / 2, y, bw, bh}, tr("Choose installer (.exe)..."), ButtonStyle::Primary)) requestInstaller();
+         y += bh + 8 * s;
+         if (ui_.button({cx - bw / 2, y, bw, bh}, tr("Original CD / ISO..."))) requestCd();  // if you own the CD: its .iso
+@@ -2075,6 +2098,15 @@ MenuResult Menu::pageDataDir() {
+             y += ui_.textHeight(s) + 4 * s;
+         }
+     }
++#if defined(__ANDROID__)
++    if (folderpicker::done()) {
++        auto fr = folderpicker::consume();
++        std::lock_guard lock(folderMutex_);
++        folderPending_ = false;
++        if (fr.ok) { pickedFolder_ = fr.path; folderPicked_ = true; }
++        else if (!fr.error.empty() && fr.error != "cancelled") dataDirError = trs("Folder import failed: %s", fr.error);
++    }
++#endif
+     {
+         std::lock_guard lock(folderMutex_);
+         if (folderPicked_) {
+diff --git a/src/render/ui_text.cpp b/src/render/ui_text.cpp
+index 4d6a68d..04a9622 100644
+--- a/src/render/ui_text.cpp
++++ b/src/render/ui_text.cpp
+@@ -7,6 +7,8 @@
+ #include <string_view>
+ #include <unordered_map>
+ 
++#include "render/ui_text_zh.inc"
++
+ namespace d2k::render {
+ 
+ namespace {
+@@ -145,7 +147,8 @@ const std::unordered_map<std::string_view, const Row*>& table() {
+ }  // namespace
+ 
+ void setUiLanguage(const std::string& code) {
+-    lang = code == "fr" ? 1 : code == "de" ? 2 : code == "es" ? 3 : code.rfind("ru", 0) == 0 ? 4 : 0;
++    lang = code == "zh" || code.rfind("zh-", 0) == 0 ? 5
++         : code == "fr" ? 1 : code == "de" ? 2 : code == "es" ? 3 : code.rfind("ru", 0) == 0 ? 4 : 0;
+ }
+ 
+ int uiLanguage() { return lang; }
+@@ -195,7 +198,12 @@ const OptionHelp* optionHelp(const std::string& label) {
+ }
+ 
+ const char* tr(const char* english) {
+-    if (lang == 0 || !english) return english;
++    if (!english) return english;
++    if (lang == 5) {  // Simplified Chinese overlay (UTF-8); missing keys fall back to English.
++        const char* z = zh::lookup(english);
++        return z && *z ? z : english;
++    }
++    if (lang == 0) return english;
+     const auto& t = table();
+     const auto it = t.find(english);
+     if (it == t.end()) return english;
+diff --git a/src/render/ui_text_zh.inc b/src/render/ui_text_zh.inc
+new file mode 100644
+index 0000000..b5a7526
+--- /dev/null
++++ b/src/render/ui_text_zh.inc
+@@ -0,0 +1,94 @@
++// Simplified-Chinese overlay for OpenD2K's own UI text (render/ui_text.cpp tr()).
++// Key = the English string (same key as the kRows tables); value = UTF-8 Chinese.
++// Only common short UI labels are translated; anything missing falls back to English.
++#pragma once
++#include <string_view>
++#include <unordered_map>
++
++namespace d2k::render {
++namespace zh {
++
++inline const std::unordered_map<std::string_view, const char*>& table() {
++    static const std::unordered_map<std::string_view, const char*> t = {
++        // common
++        {"On", "开"}, {"Off", "关"}, {"Back", "返回"}, {"OK", "确定"},
++        {"Yes", "是"}, {"No", "否"}, {"Close", "关闭"}, {"Start", "开始"},
++        {"Load game", "读取游戏"}, {"Save game", "保存游戏"}, {"Load", "读取"}, {"Save", "保存"},
++        {"Overwrite", "覆盖"}, {"Original", "原版"}, {"Enhanced", "增强"}, {"Modern", "现代"},
++        {"Classic", "经典"}, {"Auto", "自动"}, {"Native", "原生"}, {"Same", "同上"},
++        {"Language", "语言"}, {"Atreides", "阿特雷德斯"}, {"Harkonnen", "哈克南"}, {"Ordos", "奥尔多斯"},
++        {"Options", "选项"}, {"Cancel", "取消"}, {"Accept", "接受"}, {"Name", "名称"},
++        {"Score", "分数"}, {"Help & Key List", "帮助与按键"}, {"Resume", "继续"},
++        {"Loading", "加载中"}, {"Next", "下一个"}, {"Back", "返回"}, {"Exit", "退出"},
++        {"Quit", "退出"}, {"Continue", "继续"}, {"Retry", "重试"}, {"Done", "完成"},
++        {"Select", "选择"}, {"None", "无"}, {"Default", "默认"}, {"Custom", "自定义"},
++        {"Credits", "资金"}, {"Power", "电力"}, {"Output", "产出"}, {"Demand", "需求"},
++        {"Cash", "现金"}, {"Spice", "香料"}, {"Mission timer", "任务计时"},
++        // main menu
++        {"Campaign", "战役"}, {"Skirmish", "遭遇战"}, {"Multiplayer", "多人游戏"},
++        {"Load Mission", "读取任务"}, {"Select Mission", "选择任务"}, {"Save Mission", "保存任务"},
++        {"Delete Mission", "删除任务"}, {"New Game", "新游戏"}, {"Play", "游玩"},
++        {"Game data", "游戏数据"}, {"Data Folder", "数据文件夹"}, {"Open data folder", "打开数据文件夹"},
++        {"Art pack", "美术包"}, {"Updates", "更新"}, {"Community", "社区"},
++        {"Community campaigns & maps", "社区战役与地图"}, {"Custom missions", "自定义任务"},
++        {"Changelog", "更新日志"},
++        // options
++        {"Graphics", "画面"}, {"Sound", "声音"}, {"Controls", "控制"}, {"Game", "游戏"},
++        {"Settings", "设置"}, {"Video", "视频"}, {"Display", "显示"}, {"Resolution", "分辨率"},
++        {"Fullscreen", "全屏"}, {"Windowed", "窗口"}, {"Music", "音乐"}, {"Effects volume", "音效音量"},
++        {"Mouse controls", "鼠标控制"}, {"Original controls", "原版控制"}, {"Modern controls", "现代控制"},
++        {"Scroll speed", "滚动速度"}, {"Game speed", "游戏速度"}, {"Difficulty", "难度"},
++        {"Easy", "简单"}, {"Normal", "普通"}, {"Hard", "困难"},
++        {"Tactical pause", "战术暂停"}, {"Attack-move", "攻击移动"}, {"Cheats", "作弊"},
++        {"Auto save", "自动保存"}, {"UI scale", "界面缩放"}, {"VSync", "垂直同步"},
++        {"Frame rate limit", "帧率限制"}, {"Graphics API", "图形接口"},
++        {"Brightness", "亮度"}, {"Contrast", "对比度"}, {"Gamma", "伽马"}, {"Saturation", "饱和度"},
++        {"Quality", "质量"}, {"Lighting", "光照"}, {"Time of day", "时间"}, {"Day", "白天"},
++        {"Night", "夜晚"}, {"Dawn", "黎明"}, {"Dusk", "黄昏"}, {"Terrain", "地形"},
++        {"Shroud", "战争迷雾"}, {"Health", "血条"}, {"Infantry size", "步兵大小"},
++        {"Sun shadows", "阳光阴影"}, {"Smooth camera", "平滑镜头"}, {"Smooth unit motion", "平滑单位移动"},
++        {"Production queue", "生产队列"}, {"Factory rally points", "工厂集结点"},
++        {"Advanced: mix text, voices, cutscenes", "高级：混合文本、语音、过场"},
++        {"Text", "文本"}, {"Voices", "语音"}, {"Cutscenes", "过场动画"},
++        // in-game
++        {"Buildings", "建筑"}, {"Infantry", "步兵"}, {"Vehicles", "车辆"}, {"Special", "特殊"},
++        {"Repair", "修理"}, {"Sell", "出售"}, {"Guard", "守卫"}, {"Retreat", "撤退"},
++        {"Upgrade", "升级"}, {"Upgrades", "升级"}, {"Starport", "星际港"}, {"Palace", "宫殿"},
++        {"Purchase", "购买"}, {"Ready", "就绪"}, {"Hold", "暂停"}, {"Order", "命令"},
++        {"Right click: a page", "右键：翻页"}, {"Left: build", "左键：建造"},
++        {"Scroll", "滚动"}, {"Nothing to build here yet", "此处暂无可建造项"},
++        {"Nothing to build", "无可建造项"}, {"Needs a Starport", "需要星际港"},
++        {"RADAR OFFLINE", "雷达离线"}, {"FRIGATE ON ITS WAY", "护卫舰已在途中"},
++        {"Build", "建造"}, {"Build x10", "建造 x10"}, {"Repeat / Cancel", "重复 / 取消"},
++        {"Hold / Cancel", "暂停 / 取消"}, {"One fewer", "减少一个"},
++        {"Pause menu (Esc)", "暂停菜单 (Esc)"}, {"Abort Mission", "放弃任务"},
++        {"Restart", "重新开始"}, {"Mission failed", "任务失败"}, {"Mission complete", "任务完成"},
++        {"You have won", "你赢了"}, {"You have lost", "你输了"},
++        // data page
++        {"Choose folder (game data)...", "选择文件夹（游戏数据）..."},
++        {"Choose folder...", "选择文件夹..."}, {"Choose installer (.exe)...", "选择安装程序 (.exe)..."},
++        {"Original CD / ISO...", "原版 CD / ISO..."}, {"Get the free Gruntmods Edition", "获取免费的 Gruntmods 版"},
++        {"Use game folder", "使用游戏文件夹"}, {"Unpack", "解包"}, {"Copying folder", "正在复制文件夹"},
++        {"No Dune 2000 data found there.", "未在此处找到《沙丘2000》数据。"},
++        {"found", "已找到"}, {"missing", "缺失"}, {"cutscenes", "过场动画"}, {"none", "无"},
++        // multiplayer
++        {"Internet", "互联网"}, {"LAN", "局域网"}, {"Direct IP", "直连 IP"},
++        {"Host public game", "创建公开游戏"}, {"Host private game", "创建私人游戏"},
++        {"Join", "加入"}, {"Host", "主机"}, {"Room code", "房间码"},
++        {"Waiting for players...", "等待玩家..."}, {"Chat", "聊天"}, {"Replays", "回放"},
++        {"Surrender", "投降"}, {"Spectator", "观战"},
++        // misc
++        {"Add cutscenes from", "添加过场动画："}, {"Get cutscenes (Gruntmods page)", "获取过场动画（Gruntmods 页面）"},
++        {"Download", "下载"}, {"Installing", "安装中"}, {"Installed", "已安装"},
++        {"Chinese UI", "中文界面"},
++    };
++    return t;
++}
++
++inline const char* lookup(std::string_view key) {
++    auto it = table().find(key);
++    return it == table().end() ? nullptr : it->second;
++}
++
++}  // namespace zh
++}  // namespace d2k::render
+diff --git a/tools/make_zh_font.py b/tools/make_zh_font.py
+new file mode 100644
+index 0000000..0f3f779
+--- /dev/null
++++ b/tools/make_zh_font.py
+@@ -0,0 +1,48 @@
++#!/usr/bin/env python3
++"""Build a small Chinese subset of Noto Sans CJK and replace the embedded Play fonts.
++
++Run in CI before the Android build. Reads the keys/values in src/render/ui_text_zh.inc so the
++subset contains exactly the glyphs the Chinese UI can render, plus ASCII/digits/punctuation.
++"""
++import os
++import re
++import subprocess
++import sys
++from fontTools import subset
++from fontTools.ttLib import TTFont
++
++SRC_TTC = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
++ZH_INC = "src/render/ui_text_zh.inc"
++OUT = "third_party/fonts/zh/NotoSansSC-subset.ttf"
++
++
++def chinese_chars():
++    text = open(ZH_INC, encoding="utf-8").read()
++    return set(re.findall(r"[\u4e00-\u9fff]", text))
++
++
++def main():
++    if not os.path.exists(SRC_TTC):
++        # Debian/Ubuntu: install fonts-noto-cjk in CI.
++        subprocess.check_call(["bash", "-lc", "apt-get update -qq && apt-get install -y -qq fonts-noto-cjk"])
++    chars = chinese_chars()
++    extra = set("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz %s%d()[]/.,:+-_·沙丘")
++    text = "".join(sorted(chars | extra))
++    font = TTFont(SRC_TTC, fontNumber=0)
++    opts = subset.Options()
++    opts.flavor = None
++    opts.desubroutinize = True
++    s = subset.Subsetter(options=opts)
++    s.populate(text=text)
++    s.subset(font)
++    os.makedirs(os.path.dirname(OUT), exist_ok=True)
++    font.save(OUT)
++    # Replace both embedded UI fonts with the Chinese-capable subset (it keeps ASCII glyphs).
++    for name in ("Play-Regular.ttf", "Play-Bold.ttf"):
++        with open(OUT, "rb") as src, open(os.path.join("third_party/fonts/play", name), "wb") as dst:
++            dst.write(src.read())
++    print("Chinese font subset built:", os.path.getsize(OUT), "bytes,", len(chars), "glyphs")
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/tools/patch_sdl_folder_bridge.sh b/tools/patch_sdl_folder_bridge.sh
+new file mode 100644
+index 0000000..e4c9bd6
+--- /dev/null
++++ b/tools/patch_sdl_folder_bridge.sh
+@@ -0,0 +1,28 @@
++#!/usr/bin/env bash
++# Patches SDL3's SDLActivity.java to forward onActivityResult to OpenD2K's FolderBridge
++# (ACTION_OPEN_DOCUMENT_TREE). Called by the GitHub Actions workflow after SDL source is unpacked.
++set -euo pipefail
++SDL_DIR="${1:?usage: patch_sdl.sh <SDL3-source-dir>}"
++F="$SDL_DIR/android-project/app/src/main/java/org/libsdl/app/SDLActivity.java"
++[ -f "$F" ] || { echo "SDLActivity.java not found at $F" >&2; exit 1; }
++python3 - "$F" <<'PY'
++import sys
++p=sys.argv[1]; s=open(p,encoding='utf-8').read()
++needle='''    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
++        super.onActivityResult(requestCode, resultCode, data);
++
++        if (mFileDialogState != null && mFileDialogState.requestCode == requestCode) {'''
++repl='''    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
++        super.onActivityResult(requestCode, resultCode, data);
++
++        // OpenD2K: forward folder-picker results before SDL's own file-dialog handling.
++        if (org.opend2k.FolderBridge.onActivityResult(requestCode, resultCode, data)) return;
++
++        if (mFileDialogState != null && mFileDialogState.requestCode == requestCode) {'''
++if 'org.opend2k.FolderBridge.onActivityResult' in s:
++    print('already patched'); sys.exit(0)
++if needle not in s:
++    print('pattern not found in SDLActivity.java', file=sys.stderr); sys.exit(2)
++open(p,'w',encoding='utf-8').write(s.replace(needle,repl,1))
++print('patched SDLActivity.java')
++PY
