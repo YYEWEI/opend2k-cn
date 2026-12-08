@@ -68,6 +68,20 @@ jobs:
           printf 'sdk.dir=%s\nsdl.dir=/tmp/sdl3\n' "$ANDROID_HOME" > android/local.properties
           cat android/local.properties
 
+      - name: Disable C++ module scanning (PCH/clang-scan-deps fix)
+        working-directory: src/android
+        run: |
+          python3 - <<'EOF'
+          p = 'app/build.gradle'
+          s = open(p).read()
+          old = '"-DANDROID_STL=c++_shared",'
+          new = '"-DANDROID_STL=c++_shared", "-DCMAKE_CXX_SCAN_FOR_MODULES=OFF",'
+          assert old in s, 'pattern not found in build.gradle'
+          open(p, 'w').write(s.replace(old, new, 1))
+          print('patched build.gradle')
+          EOF
+          grep -n 'CMAKE_CXX_SCAN' app/build.gradle
+
       - name: Build debug APK
         working-directory: src/android
         run: |
