@@ -136,15 +136,13 @@ index 0000000..65bf696
 +}
 diff --git a/src/platform/folder_picker.hpp b/src/platform/folder_picker.hpp
 new file mode 100644
-index 0000000..66c78ea
+index 0000000..15b1d84
 --- /dev/null
 +++ b/src/platform/folder_picker.hpp
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,14 @@
 +#pragma once
 +// Android "choose game-data folder" picker via ACTION_OPEN_DOCUMENT_TREE (org.opend2k.FolderBridge).
-+#if __cplusplus >= 201703L
 +#include <string>
-+#endif
 +
 +namespace d2k::platform::folderpicker {
 +
@@ -261,7 +259,7 @@ index 0000000..153bd3c
 +
 +}  // extern "C"
 diff --git a/src/platform/menu.cpp b/src/platform/menu.cpp
-index 0d38bf5..32a3df0 100644
+index 0d38bf5..f308426 100644
 --- a/src/platform/menu.cpp
 +++ b/src/platform/menu.cpp
 @@ -1,6 +1,9 @@
@@ -283,14 +281,15 @@ index 0d38bf5..32a3df0 100644
      const float contentH = std::max(2 + tabRows * (h + gap) + 4 + (tab == 0 ? 2 * (h + gap) + 30 + 22 + 4 + (kTouchPlatform ? 0 : 8 + 30 + 22 + 4) : 0),
                                      optionsListH_);
      float y = (ui_.beginScroll(view, optionsScroll_, contentH * sy, std::max(4.f, 5 * sy)) - oy) / sy + 2;
-@@ -1469,6 +1472,14 @@ MenuResult Menu::pageOptions() {
+@@ -1469,6 +1472,15 @@ MenuResult Menu::pageOptions() {
              const float langY = y;
              y += languageOptionRows(ui_, settings_, [&](int i) { return R(x, langY + i * (h + gap), w, h); }) * (h + gap);
          }
 +        {
-+            const bool zh = settings_.language == "zh" || settings_.language.rfind("zh-", 0) == 0;
-+            if (ui_.choice(R(x, y, w, h), tr("Chinese UI"), zh ? 1 : 0, {tr("Off"), tr("On")})) {
-+                settings_.language = zh ? "en" : "zh";
++            // One-tap Simplified Chinese UI toggle (ui_.choice takes an int& index).
++            int zh = (settings_.language == "zh" || settings_.language.rfind("zh-", 0) == 0) ? 1 : 0;
++            if (ui_.choice(R(x, y, w, h), tr("Chinese UI"), zh, {tr("Off"), tr("On")})) {
++                settings_.language = zh ? "zh" : "en";
 +                settings_.languageText = settings_.languageVoices = settings_.languageMovies = "";
 +            }
 +        }
@@ -298,7 +297,7 @@ index 0d38bf5..32a3df0 100644
          {
              // Cutscenes (Off / On / On + the intro at startup).
              int cut = !settings_.cutscenes ? 0 : settings_.introOnStartup ? 2 : 1;
-@@ -1709,6 +1720,14 @@ MenuResult Menu::pageGraphics() {
+@@ -1709,6 +1721,14 @@ MenuResult Menu::pageGraphics() {
  }
  
  void Menu::requestFolder() {
@@ -313,7 +312,7 @@ index 0d38bf5..32a3df0 100644
      {
          std::lock_guard lock(folderMutex_);
          if (folderPending_) return;
-@@ -1848,6 +1867,10 @@ void Menu::documentsSection(float& y, float cx, float w, float s, float bw, floa
+@@ -1848,6 +1868,10 @@ void Menu::documentsSection(float& y, float cx, float w, float s, float bw, floa
      }
      if constexpr (kAndroid) {
          y += 4 * s;
@@ -324,7 +323,7 @@ index 0d38bf5..32a3df0 100644
          if (ui_.button({cx - bw / 2, y, bw, bh}, tr("Choose installer (.exe)..."), ButtonStyle::Primary)) requestInstaller();
          y += bh + 8 * s;
          if (ui_.button({cx - bw / 2, y, bw, bh}, tr("Original CD / ISO..."))) requestCd();  // if you own the CD: its .iso
-@@ -2075,6 +2098,15 @@ MenuResult Menu::pageDataDir() {
+@@ -2075,6 +2099,15 @@ MenuResult Menu::pageDataDir() {
              y += ui_.textHeight(s) + 4 * s;
          }
      }
