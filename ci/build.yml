@@ -1,0 +1,59 @@
+# 这个是 GitHub Actions workflow 源文件。
+#
+# 因为自动化 token 没有 workflow scope，无法直接写入 .github/workflows/，
+# 所以先放在这里。请把它移动到正确位置：
+#   ci/build.yml  ->  .github/workflows/build.yml
+# 移动后 commit，Actions 就会自动开跑。
+
+name: Build OpenD2K CN
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: OpenD2K/opend2k
+          ref: 37f3f29
+          path: src
+      - uses: actions/checkout@v4
+        with:
+          path: patchrepo
+      - working-directory: src
+        run: git apply --verbose ../patchrepo/cn.patch
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - run: |
+          sdkmanager --install "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.31.6" "platform-tools"
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+      - run: |
+          curl -fsSL -o /tmp/SDL3.tar.gz https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20.tar.gz
+          echo "f3bb06f55bed9557227a700af2ea62e49497ebdf58037732a731a5fb3ef8581f  /tmp/SDL3.tar.gz" | sha256sum -c -
+          mkdir -p /tmp/sdl3 && tar -xzf /tmp/SDL3.tar.gz -C /tmp/sdl3 --strip-components=1
+      - run: bash src/tools/patch_sdl_folder_bridge.sh /tmp/sdl3
+      - working-directory: src
+        run: |
+          pip3 install --quiet fonttools brotli
+          python3 tools/make_zh_font.py
+      - working-directory: src
+        run: printf 'sdk.dir=%s\nsdl.dir=/tmp/sdl3\n' "$ANDROID_HOME" > android/local.properties
+      - working-directory: src/android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
+      - run: |
+          mkdir -p out
+          cp src/android/app/build/outputs/apk/debug/*.apk out/OpenD2K-CN.apk
+          sha256sum out/OpenD2K-CN.apk | tee out/OpenD2K-CN.apk.sha256
+          ls -lh out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenD2K-CN-APK
+          path: out/*
+          retention-days: 90
