@@ -22,12 +22,11 @@
 
 | 项目 | 状态 |
 |---|---|
-| `cn.patch`（28345 字节，9 个文件改动） | ✅ 已提交到仓库 |
-| `README.md` / `BUILD.md` | ✅ 已提交 |
-| GitHub Actions workflow | ❌ 推不上去（见「已知问题 1」） |
-| 补丁在 base commit 上可 apply | ✅ 已验证 `git apply --check` 通过 |
+| `cn.patch`（28391 字节，9 个文件改动） | ✅ 已提交，`git apply --check` 通过 |
+| `README.md` / `BUILD.md` / `HANDOFF.md` | ✅ 已提交 |
+| GitHub Actions workflow | ✅ 已提交，push 自动触发 |
+| **云端编译** | ✅ **成功** — run `48096857055`，APK 54,154,392 bytes |
 | 本地 arm64 编译 | ❌ 放弃（见「为什么走云端」） |
-| 云端编译 | ⏳ 未跑通（workflow 未推上去） |
 
 **上游基准 commit：`37f3f294cab5c3b5349e3e479de60508124e3fce`**（= 上游当前 main HEAD）
 补丁就是基于这个 commit 生成的，`git apply` 能干净打上。
@@ -105,7 +104,7 @@ if (folderpicker::done()) {
     auto fr = folderpicker::consume();
     folderPending_ = false;
     if (fr.ok) { pickedFolder_ = fr.path; folderPicked_ = true; }
-    else if (...) dataDirError = trs("Folder import failed: %s", fr.error);
+    else if (... ) dataDirError = trs("Folder import failed: %s", fr.error);
 }
 #endif
 ```
@@ -179,14 +178,80 @@ if (org.opend2k.FolderBridge.onActivityResult(requestCode, resultCode, data)) re
 
 ---
 
+## 四½、CI 踩坑实录（四次失败才跑通）
+
+第一次到第四次失败的原因，按出现顺序：
+
+### 失败 1：`ref: 37f3f29` 被当成分支名
+
+```
+git fetch ... +refs/heads/37f3f29*:refs/remotes/origin/37f3f29*
+The process '/usr/bin/git' failed with exit code 1
+```
+
+`actions/checkout` 对短 SHA 会拼成 `refs/heads/<sha>` 去 fetch，找不到分支就失败。
+**修复**：改用完整 40 位 SHA `37f3f294cab5c3b5349e3e479de60508124e3fce`。
+
+### 失败 2：`setup-android@v3` 装已废弃的 `tools` 包
+
+```
+sdkmanager tools
+Error: The process '.../sdkmanager' failed with exit code 1
+```
+
+`android-actions/setup-android@v3` 默认 `packages: 'tools platform-tools'`，而 `tools` 包早已从 SDK 仓库下架。
+**修复**：显式指定 `packages: 'platforms;android-35 build-tools;35.0.0 platform-tools'`，NDK 和 CMake 另起一步装。
+
+### 失败 3：PCH 由不同分支编译器生成
+
+```
+error: PCH file built from a different branch
+((https://android.googlesource.com/toolchain/llvm-project d8003a456...)) than the compiler ((1ubuntu1))
+```
+
+CMake 用 NDK 的 `clang++` 生成了 `cmake_pch.hxx.pch`，但 C++ 模块扫描调的是**系统的** `/usr/bin/clang-scan-deps-18`（GitHub runner 预装），两者不是同一次 LLVM 构建，PCH 校验失败。
+**修复**：给 cmake 加 `-DCMAKE_CXX_SCAN_FOR_MODULES=OFF`（在 workflow 里用 python patch `app/build.gradle` 的 `arguments`）。
+
+### 失败 4：`ui_.choice()` 需要 `int&` 左值
+
+```
+src/platform/menu.cpp:1477:61: error: non-const lvalue reference to type 'int'
+cannot bind to a temporary of type 'int'
+```
+
+我写的中文开关传了 `zh ? 1 : 0`（临时值），而 `Ui::choice` 签名是 `bool choice(..., int& index, ...)`。
+**修复**：改用局部变量
+```cpp
+int zh = (settings_.language == "zh" || settings_.language.rfind("zh-", 0) == 0) ? 1 : 0;
+if (ui_.choice(R(x, y, w, h), tr("Chinese UI"), zh, {tr("Off"), tr("On")})) {
+    settings_.language = zh ? "zh" : "en";
+    ...
+}
+```
+
+这个错误大概率就是本地那次「跑到 369/470 挂掉」的真凶（当时日志被清空没查到）。
+
+另外顺手修了 `folder_picker.hpp` 里 `#if __cplusplus >= 201703L #include <string> #endif` 这个隐患 —— 条件 include 一旦不成立，后面用 `std::string` 就编译不过，改成无条件 include。
+
+### 附带：NDK 下载偶发损坏
+
+```
+Warning: An error occurred while preparing SDK package NDK (Side by side) 27.2.12479018:
+Error on ZipFile unknown archive
+```
+
+`sdkmanager` 下的 NDK zip 偶尔损坏（约 1 GB）。**重跑一次**即可，不用改配置。
+
+---
+
 ## 五、云端方案怎么工作
 
-仓库里只有 **4 个文件**（不放 1200 个源码文件）：
+仓库里只有 **3 个文件**（不放 1200 个源码文件）：
 
 ```
 cn.patch                       28 KB   全部改动
 .github/workflows/build.yml    ~2 KB   构建流程
-README.md / BUILD.md / HANDOFF.md
+README.md
 ```
 
 workflow 流程：
@@ -206,16 +271,15 @@ workflow 流程：
 
 ## 六、已知问题
 
-### 1. workflow 文件推不上去（当前阻塞）
+### 1. workflow 文件推不上去（已解决）
 
-提交 `.github/workflows/build.yml` 反复报 **404 Not Found**，而普通路径（`BUILD.md`、`cn.patch`、`README.md`）提交正常。
+提交 `.github/workflows/build.yml` 曾反复报 **404 Not Found**，普通路径（`BUILD.md`、`cn.patch`）则正常。
 
-**原因**：GitHub 对 `.github/workflows/` 下的文件要求 token 带 `workflow` scope，当前自动化 token 没有。
+**原因**：GitHub 要求写 `.github/workflows/` 的 token 带 `workflow` scope。DSH 集成的 token 只有 `Contents: write`，没有 `workflow`。
 
-**解决**（三选一）：
-- **A（推荐）** 在 GitHub 网页上手动新建 `.github/workflows/build.yml`，内容复制本仓库 `BUILD.md` 里的 YAML
-- B 给 token 补 `workflow` scope 后重新提交
-- C 用个人 PAT（带 `workflow` scope）本地 `git push`
+**解决**：用带 `repo` + `workflow` scope 的 classic PAT 推送，一次成功。
+
+> 换 token 时注意：`github_pat_` 开头的是 fine-grained PAT，需要单独给目标仓库勾 `Contents: Read and write` + `Workflows: Read and write`；`ghp_` 开头的是 classic PAT，scope 在 `x-oauth-scopes` 头里能看到。
 
 ### 2. 中文只覆盖 UI 层，游戏内文本仍是英文
 
@@ -236,33 +300,40 @@ native 编译到 369/470 挂了两个 C++ 错误，`/tmp` 被清空导致日志�
 
 ### 5. `third_party/fonts/zh/NotoSansSC-subset.ttf` 未提交
 
-本地有这个文件（139 KB），但 CI 里会重新生成，所以仓库里不放二进制。
+本地有这个文件（139 KB），但 CI 里会重新生成，所以仓库里不放二进制（`github_commit_files` 也不方便传二进制）。
 
 ---
 
-## 七、下一步
+## 七、下一步（接手者要做的）
 
-**优先级 1：让 workflow 跑起来**
-1. 手动在 GitHub 网页建 `.github/workflows/build.yml`（内容见 `BUILD.md`）
-2. 等 Actions 跑完，看日志
-3. 如果有 C++ 编译错误，大概率是：
-   - `folder_picker.hpp` 的 `#if __cplusplus >= 201703L` 判断太保守 → 改成直接 `#include <string>`
-   - JNI 函数签名和 Java `native` 声明不匹配
-   - `documentsDir()` 需要 `platform/data_dir.hpp`（已 include，确认一下）
+构建链路已经跑通，剩下的都是验证和扩展。
 
-**优先级 2：验证功能**
-- 装上 APK，选项页看有没有 `Chinese UI` 这一行
-- 打开开关，菜单应该变中文
-- 数据页看有没有「选择文件夹（游戏数据）...」按钮
-- 点它，系统文件选择器应该弹出，选中 `Dune 2000` 文件夹后自动复制
+**优先级 1：装上验证**
+```bash
+adb uninstall com.opend2k.app
+adb install OpenD2K-CN.apk
+```
+装好后逐项确认：
+- `Options → General` 里有没有 `Chinese UI` 这一行，切到 `On` 菜单是否变中文
+- 数据页有没有「选择文件夹（游戏数据）...」按钮
+- 点击后系统文件选择器是否弹出，选中含 `data/` 的 `Dune 2000` 目录是否能自动复制并识别
 
-**优先级 3：扩大汉化**
-- 往 `ui_text_zh.inc` 加条目（key 必须是 `ui_text_*.inc` 里的英文原文，一字不差）
-- 加完 `make_zh_font.py` 会自动把新汉字收进字体子集
-- 想汉化游戏本体文本 → 需要另做 `Text.UIB` 汉化 + bitmap font，是独立工程
+如果中文显示成方块 → 字体子集没生效；如果按钮点了没反应 → SDL 的 activity-result 转发没打上（检查 workflow 第 9 步）。
+
+**优先级 2：扩大汉化**
+- 往 `ui_text_zh.inc` 加条目，key 必须是 `ui_text_*.inc` 里的英文原文，一字不差
+- 加完 `make_zh_font.py` 会自动把新汉字收进字体子集，不用手动处理字体
+- 当前覆盖约 230 条，`ui_text_*.inc` 里总共约 1287 行，还有很大空间
+
+**优先级 3：游戏本体文本（独立工程）**
+单位名、建筑名、任务简报、过场字幕来自游戏数据里的 `UI_DATA/Text.UIB`（1429 条），和 OpenD2K 自己的 UI 文本是两套东西。
+
+要汉化它得解决字体问题：游戏内文本走点位图字体 `FONT.FNT`（256 字形，无汉字）。有两条路：
+- 重做 bitmap font，塞进汉字字形（工作量大，但 Original 模式也能显示中文）
+- 只在 Enhanced/3D 模式用 TTF 渲染游戏文本（要改渲染路径）
 
 **优先级 4：上游贡献（可选）**
-「选择文件夹」这个功能对上游也有价值（安卓上 SDL 不支持文件夹对话框是个真实缺陷）。可以考虑给 OpenD2K 提 PR。
+「选择文件夹」对上游也有价值 —— 安卓上 SDL 不支持文件夹对话框是真实缺陷。可以考虑给 OpenD2K 提 PR，但注意上游对 UI 改动可能有自己的设计意见。
 
 ---
 
@@ -299,4 +370,4 @@ native 编译到 369/470 挂了两个 C++ 错误，`/tmp` 被清空导致日志�
 
 ---
 
-*本报告记录真实踩坑过程，供后续接手者少走弯路。*
+*本报告由 AI 助手在接管期间整理，记录真实踩坑过程，供后续接手者少走弯路。*
