@@ -13,7 +13,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: OpenD2K/opend2k
-          ref: 37f3f29
+          ref: 37f3f294cab5c3b5349e3e479de60508124e3fce
           path: src
 
       - name: Checkout this repo (patch)
