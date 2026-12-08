@@ -72,7 +72,17 @@ jobs:
         working-directory: src/android
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --stacktrace
+          set +e
+          ./gradlew assembleDebug --no-daemon --stacktrace > /tmp/build.log 2>&1
+          RC=$?
+          echo "=== gradle exit: $RC ==="
+          tail -150 /tmp/build.log
+          echo "=== CMake logs ==="
+          find app/.cxx -name 'CMakeError.log' -o -name 'CMakeOutput.log' 2>/dev/null | while read f; do
+            echo "--- $f"
+            tail -60 "$f"
+          done
+          exit $RC
 
       - name: Collect APK
         run: |
