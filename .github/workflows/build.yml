@@ -129,6 +129,7 @@ jobs:
           TAG="ci-$(date -u +%Y%m%d-%H%M%S)"
           NOTES="cn.patch $(sha256sum patchrepo/cn.patch | cut -c1-16) | app $(cat out/OpenD2K-CN.apk.sha256 | cut -c1-16) | commit ${GITHUB_SHA::8}"
           gh release create "$TAG" out/OpenD2K-CN.apk out/OpenD2K-CN.apk.sha256 \
+            --repo "$GITHUB_REPOSITORY" \
             --title "OpenD2K-CN $TAG" --notes "$NOTES"
           echo "published $TAG"
-          gh release view "$TAG" --json url,assets --jq '.url, (.assets[] | "\(.name) \(.size)")'
+          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json url,assets
