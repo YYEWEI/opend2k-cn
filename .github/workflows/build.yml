@@ -35,6 +35,10 @@ jobs:
         working-directory: src
         run: git apply --verbose ../patchrepo/cn-fix-folder-bridge.patch
 
+      - name: Apply i18n + public data folder + copy progress
+        working-directory: src
+        run: git apply --verbose ../patchrepo/cn-i18n-publicdir-progress.patch
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:

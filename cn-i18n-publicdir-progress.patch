@@ -1,0 +1,432 @@
+diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+index ac56796..cd1bf92 100644
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -14,6 +14,8 @@
+     <uses-permission android:name="android.permission.VIBRATE" />
+     <!-- the art pack download (Options > Art pack) -->
+     <uses-permission android:name="android.permission.INTERNET" />
++    <!-- OpenD2K: keep imported game data in a user-visible public folder instead of Android/data/<pkg>/files -->
++    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+     <!-- multiplayer LAN discovery (UDP broadcast beacons; docs/multiplayer.md) -->
+     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+diff --git a/android/app/src/main/java/org/opend2k/FolderBridge.java b/android/app/src/main/java/org/opend2k/FolderBridge.java
+index 65bf696..2d7248d 100644
+--- a/android/app/src/main/java/org/opend2k/FolderBridge.java
++++ b/android/app/src/main/java/org/opend2k/FolderBridge.java
+@@ -5,7 +5,9 @@ import android.content.Context;
+ import android.content.Intent;
+ import android.net.Uri;
+ import android.os.Build;
++import android.os.Environment;
+ import android.provider.DocumentsContract;
++import android.provider.Settings;
+ 
+ import java.io.File;
+ import java.io.FileOutputStream;
+@@ -19,6 +21,7 @@ import java.io.OutputStream;
+  */
+ public final class FolderBridge {
+     private static final int REQUEST_CODE = 4242;
++    private static final int kMaxDepth = 64;  // guards against a provider reporting a directory cycle
+     private static native void nativeOnFolder(long ctx, String path, String error);
+     private static native void nativeOnFolderProgress(long ctx, long done, long total, String current);
+ 
+@@ -29,16 +32,30 @@ public final class FolderBridge {
+     /** Called from JNI on the UI thread. */
+     public static void pick(final Activity act, final long ctx, final String destDir) {
+         activity = act;
+-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+-            try { intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, Uri.parse("/storage/emulated/0")); } catch (Exception ignored) {}
++        // Writing the imported data to a user-visible public folder (not Android/data/<pkg>/files) needs
++        // MANAGE_EXTERNAL_STORAGE on Android 11+. Ask for it once, then the player taps the button again.
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
++            try {
++                Intent settings = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
++                        Uri.parse("package:" + act.getPackageName()));
++                act.startActivity(settings);
++            } catch (Throwable ignored) {
++                try { act.startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)); }
++                catch (Throwable ignored2) {}
++            }
++            nativeOnFolder(ctx, "", "请先开启所有文件访问权限再重试");
++            return;
+         }
++        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
++        // No EXTRA_INITIAL_URI: DocumentsUI only accepts a content:// document URI there; a file path makes it
++        // bail out before any result comes back, which looks like "the button does nothing".
+         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
++        pendingCtx = ctx; pendingDest = destDir;
+         try {
+             act.startActivityForResult(intent, REQUEST_CODE);
+-            pendingCtx = ctx; pendingDest = destDir;
+-        } catch (Exception e) {
+-            nativeOnFolder(ctx, "", "no file manager: " + e.getMessage());
++        } catch (Throwable e) {
++            pendingCtx = 0; pendingDest = null;
++            nativeOnFolder(ctx, "", "no file manager: " + e);
+         }
+     }
+ 
+@@ -47,38 +64,91 @@ public final class FolderBridge {
+         if (requestCode != REQUEST_CODE) return false;
+         final long ctx = pendingCtx; final String dest = pendingDest;
+         pendingCtx = 0; pendingDest = null;
++        final Activity act = activity;
+         if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
+             nativeOnFolder(ctx, "", "cancelled"); return true;
+         }
++        if (act == null) { nativeOnFolder(ctx, "", "folder picker: no activity"); return true; }
+         final Uri tree = data.getData();
+-        try { activity.getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception ignored) {}
+-        final Context app = activity.getApplicationContext();
++        try { act.getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Throwable ignored) {}
++        final Context app = act.getApplicationContext();
+         new Thread(() -> {
+             try {
+                 String out = copyTree(app, tree, dest, ctx);
+                 nativeOnFolder(ctx, out, "");
+-            } catch (Exception e) {
+-                nativeOnFolder(ctx, "", e.getClass().getSimpleName() + ": " + e.getMessage());
++            } catch (Throwable t) {
++                // Throwable, not Exception: a StackOverflowError here used to kill this thread with no callback at
++                // all, so the native side waited forever (folderPending_ stuck, no error on screen).
++                nativeOnFolder(ctx, "", t.getClass().getSimpleName() + ": " + t.getMessage());
+             }
+         }, "opend2k-folder-copy").start();
+         return true;
+     }
+ 
+     private static String copyTree(Context ctx, Uri treeUri, String destDir, long nativeCtx) throws IOException {
+-        String rootName = displayName(ctx, treeUri);
+-        if (rootName == null || rootName.isEmpty()) rootName = "PickedData";
++        String rootName = safeName(displayName(ctx, treeUri));
+         File dest = new File(destDir, rootName);
+         if (!dest.exists() && !dest.mkdirs()) throw new IOException("cannot create " + dest);
+         long[] counter = new long[]{0};
+-        copyNode(ctx, treeUri, dest, nativeCtx, counter);
+-        if (new File(dest, "data").isDirectory()) return dest.getAbsolutePath();
+-        File[] kids = dest.listFiles();
+-        if (kids != null) for (File k : kids) if (k.isDirectory() && new File(k, "data").isDirectory()) return k.getAbsolutePath();
++        // First pass: sum the total byte size so the progress bar can show a real global percentage instead of
++        // resetting for every file. Cheap (cursor metadata only, no file content is read).
++        long[] total = new long[]{sumTree(ctx, treeUri, DocumentsContract.getTreeDocumentId(treeUri), 0)};
++        // The document id of the picked folder comes from getTreeDocumentId(); the ids of its children are their
++        // own COLUMN_DOCUMENT_ID (see copyNode).
++        copyNode(ctx, treeUri, DocumentsContract.getTreeDocumentId(treeUri), dest, nativeCtx, counter, total, 0);
++        // Accept the picked folder itself ("data" chosen directly), a data folder inside it, or one level below
++        // (the player picked the folder above "Dune 2000").
++        final String found = findDataDir(dest, 2);
++        if (found != null) return found;
+         throw new IOException("no Dune 2000/data folder in the picked folder");
+     }
+ 
+-    private static void copyNode(Context ctx, Uri dirUri, File outDir, long nativeCtx, long[] counter) throws IOException {
+-        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(dirUri, DocumentsContract.getTreeDocumentId(dirUri));
++    private static String findDataDir(File dir, int depth) {
++        if (isDataDir(dir)) return dir.getAbsolutePath();
++        if (depth <= 0) return null;
++        File[] kids = dir.listFiles();
++        if (kids == null) return null;
++        for (File k : kids) {
++            if (!k.isDirectory()) continue;
++            final String d = findDataDir(k, depth - 1);
++            if (d != null) return d;
++        }
++        return null;
++    }
++
++    /** Same test as platform/data_dir.cpp isDataDir: DATA.R16 plus bin/Templates.bin. */
++    private static boolean isDataDir(File dir) {
++        return new File(dir, "DATA.R16").isFile() && new File(new File(dir, "bin"), "Templates.bin").isFile();
++    }
++
++    /** Sum COLUMN_SIZE of every file under a document tree (metadata only; no content read). */
++    private static long sumTree(Context ctx, Uri treeUri, String dirId, int depth) {
++        if (depth > kMaxDepth) return 0;
++        long sum = 0;
++        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirId);
++        android.database.Cursor c = ctx.getContentResolver().query(childrenUri,
++                new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,
++                             DocumentsContract.Document.COLUMN_MIME_TYPE,
++                             DocumentsContract.Document.COLUMN_SIZE}, null, null, null);
++        if (c == null) return 0;
++        try {
++            while (c.moveToNext()) {
++                String id = c.getString(0), mime = c.getString(1);
++                long size = c.getLong(2);
++                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime))
++                    sum += sumTree(ctx, treeUri, id, depth + 1);
++                else if (size > 0) sum += size;
++            }
++        } catch (Throwable ignored) { return sum; } finally { c.close(); }
++        return sum;
++    }
++
++    private static void copyNode(Context ctx, Uri treeUri, String dirId, File outDir, long nativeCtx, long[] counter,
++                                 long[] total, int depth) throws IOException {
++        if (depth > kMaxDepth) throw new IOException("folder tree too deep: " + outDir);
++        // dirId must be THIS directory's document id. getTreeDocumentId() always returns the picked root, so
++        // passing it here made every level list the root again (endless recursion, no file ever copied).
++        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirId);
+         android.database.Cursor c = ctx.getContentResolver().query(childrenUri,
+                 new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                              DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+@@ -90,28 +160,55 @@ public final class FolderBridge {
+                 String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
+                 long size = c.getLong(3);
+                 if (name == null || name.equals(".") || name.equals("..")) continue;
+-                Uri child = DocumentsContract.buildDocumentUriUsingTree(dirUri, id);
++                Uri child = DocumentsContract.buildDocumentUriUsingTree(treeUri, id);
+                 File target = new File(outDir, name);
+                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                     if (!target.exists() && !target.mkdirs()) throw new IOException("cannot create " + target);
+-                    copyNode(ctx, child, target, nativeCtx, counter);
+-                } else copyFile(ctx, child, target, nativeCtx, counter, size);
++                    copyNode(ctx, treeUri, id, target, nativeCtx, counter, total, depth + 1);
++                } else copyFile(ctx, child, target, nativeCtx, counter, total);
+             }
+         } finally { c.close(); }
+     }
+ 
+-    private static void copyFile(Context ctx, Uri src, File dst, long nativeCtx, long[] counter, long size) throws IOException {
++    private static void copyFile(Context ctx, Uri src, File dst, long nativeCtx, long[] counter, long[] total) throws IOException {
+         try (InputStream in = ctx.getContentResolver().openInputStream(src); OutputStream os = new FileOutputStream(dst)) {
+             if (in == null) throw new IOException("cannot read " + src);
+             byte[] buf = new byte[256 * 1024]; int n;
+-            while ((n = in.read(buf)) > 0) { os.write(buf, 0, n); counter[0] += n; nativeOnFolderProgress(nativeCtx, counter[0], size > 0 ? size : counter[0], dst.getName()); }
++            while ((n = in.read(buf)) > 0) {
++                os.write(buf, 0, n); counter[0] += n;
++                nativeOnFolderProgress(nativeCtx, counter[0], total[0], dst.getName());
++            }
+         }
+     }
+ 
+     private static String displayName(Context ctx, Uri uri) {
+-        android.database.Cursor c = ctx.getContentResolver().query(uri,
+-                new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null);
+-        if (c == null) return null;
+-        try { return c.moveToFirst() ? c.getString(0) : null; } finally { c.close(); }
++        try {
++            android.database.Cursor c = ctx.getContentResolver().query(uri,
++                    new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null);
++            if (c != null) {
++                try { if (c.moveToFirst()) return c.getString(0); } finally { c.close(); }
++            }
++        } catch (Throwable ignored) {}
++        // A tree URI answers with a *root* cursor on several providers (no display_name column), so fall back to
++        // the document id: "primary:Dune 2000" -> "Dune 2000", "primary:" -> "PickedData".
++        try {
++            String id = DocumentsContract.getTreeDocumentId(uri);
++            int colon = id.indexOf(':');
++            return colon >= 0 ? id.substring(colon + 1) : id;
++        } catch (Throwable ignored) { return null; }
++    }
++
++    /** One path segment: drop separators, characters the file system refuses, and a leading "." (".."). */
++    private static String safeName(String name) {
++        if (name == null) return "PickedData";
++        StringBuilder b = new StringBuilder(name.length());
++        for (int i = 0; i < name.length(); i++) {
++            char ch = name.charAt(i);
++            b.append(ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' ||
++                     ch == '>' || ch == '|' || ch < 0x20 ? '_' : ch);
++        }
++        String s = b.toString().trim();
++        while (s.startsWith(".")) s = s.substring(1);
++        return s.isEmpty() ? "PickedData" : s;
+     }
+ }
+diff --git a/src/platform/data_dir.cpp b/src/platform/data_dir.cpp
+index 9c4fd99..f0ba442 100644
+--- a/src/platform/data_dir.cpp
++++ b/src/platform/data_dir.cpp
+@@ -150,13 +150,17 @@ const std::vector<std::string>& builtinMissionDirs() {
+ std::string documentsDir() {
+     if constexpr (!kTouchPlatform) return {};
+ #if defined(__ANDROID__)
+-    // Android: the app's external files folder (Android/data/com.opend2k.app/files): reachable over USB / a file
+-    // manager without a storage permission; the player copies the "Dune 2000" folder (or the installer) there.
+-    const char* d = SDL_GetAndroidExternalStoragePath();
++    // OpenD2K: keep imported data in a user-visible PUBLIC folder, not the hidden Android/data/<pkg>/files.
++    // /sdcard/dsh/opend2k/OpenD2K-Data is reachable from any file manager and over USB, so the player can
++    // inspect / back up / delete the imported game data. Requires MANAGE_EXTERNAL_STORAGE (requested by
++    // FolderBridge.pick). EXTERNAL_STORAGE is set by Android to /storage/emulated/0 on virtually all devices.
++    const char* ext = SDL_getenv("EXTERNAL_STORAGE");
++    std::string root = ext && *ext ? ext : "/storage/emulated/0";
++    return (fs::path(root) / "dsh" / "opend2k" / "OpenD2K-Data").string();
+ #else
+     const char* d = SDL_GetUserFolder(SDL_FOLDER_DOCUMENTS);
+-#endif
+     return d ? std::string(d) : std::string();
++#endif
+ }
+ 
+ DocumentsScan scanDocuments() {
+diff --git a/src/platform/folder_picker_android.cpp b/src/platform/folder_picker_android.cpp
+index 153bd3c..821634b 100644
+--- a/src/platform/folder_picker_android.cpp
++++ b/src/platform/folder_picker_android.cpp
+@@ -43,6 +43,14 @@ jclass bridgeClass(JNIEnv* env) {
+     return cls;
+ }
+ 
++// Publishes the result for a failure that happens before Java can call us back, so done() eventually turns
++// true: Menu::requestFolder() sets folderPending_ before pick() and only clears it when consume() runs.
++void failPending(Pending* p, const char* why) {
++    if (!p) return;
++    p->error = why;
++    p->done.store(true);
++}
++
+ }  // namespace
+ 
+ bool available() {
+@@ -52,17 +60,21 @@ bool available() {
+ 
+ void pick(const std::string& destDir) {
+     if (gPending.load()) return;
++    auto* p = new Pending();
++    gPending.store(p);  // published first: every early return below must still finish this result
+     JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+     jclass cls = env ? bridgeClass(env) : nullptr;
+-    jmethodID m = cls ? env->GetStaticMethodID(cls, "pick", "(Landroid/app/Activity;JLjava/lang/String;)V") : nullptr;
+-    if (!m) { if (env && env->ExceptionCheck()) env->ExceptionClear(); return; }
+-    auto* p = new Pending();
+-    gPending.store(p);
++    jmethodID m = nullptr;
++    if (cls) {
++        m = env->GetStaticMethodID(cls, "pick", "(Landroid/app/Activity;JLjava/lang/String;)V");
++        if (env->ExceptionCheck()) { env->ExceptionClear(); m = nullptr; }
++    }
++    if (!m) { failPending(p, "folder picker bridge unavailable"); return; }
+     jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+     jstring dest = env->NewStringUTF(destDir.c_str());
+     env->CallStaticVoidMethod(cls, m, activity, jlong(reinterpret_cast<std::intptr_t>(p)), dest);
+-    if (env->ExceptionCheck()) { env->ExceptionClear(); p->error = "folder picker exception"; p->done.store(true); }
+-    env->DeleteLocalRef(dest);
++    if (env->ExceptionCheck()) { env->ExceptionClear(); failPending(p, "folder picker exception"); }
++    if (dest) env->DeleteLocalRef(dest);
+     if (activity) env->DeleteLocalRef(activity);
+ }
+ 
+@@ -92,7 +104,12 @@ JNIEXPORT void JNICALL Java_org_opend2k_FolderBridge_nativeOnFolder(JNIEnv* env,
+ 
+ JNIEXPORT void JNICALL Java_org_opend2k_FolderBridge_nativeOnFolderProgress(JNIEnv* env, jclass, jlong ctx, jlong done, jlong total, jstring) {
+     auto* p = reinterpret_cast<d2k::platform::folderpicker::Pending*>(static_cast<std::intptr_t>(ctx));
+-    if (p && total > 0) p->progress.store(float(done) / float(total));
++    if (!p || total <= 0) return;
++    // done is the cumulative byte count while total is one file's size, so clamp instead of storing >1.
++    float f = float(done) / float(total);
++    if (f < 0.f) f = 0.f;
++    if (f > 1.f) f = 1.f;
++    p->progress.store(f);
+ }
+ 
+ }  // extern "C"
+diff --git a/src/platform/menu.cpp b/src/platform/menu.cpp
+index f308426..611118f 100644
+--- a/src/platform/menu.cpp
++++ b/src/platform/menu.cpp
+@@ -2072,6 +2072,27 @@ MenuResult Menu::pageDataDir() {
+         return res;
+     }
+ 
++#if defined(__ANDROID__)
++    // Folder-picker copy progress: the JNI bridge reports the copied byte fraction while the worker
++    // thread copies the picked tree. Show the same bar as the .exe importer so the player sees activity.
++    if (folderPending_ && !folderpicker::done()) {
++        const float fp = std::clamp(folderpicker::progress(), 0.f, 1.f);
++        ui_.text(tr("Copying folder"), cx, y, theme::kText, s, Align::Centre);
++        y += ui_.textHeight(s) + 14 * s;
++        const SDL_FRect fbar{cx - 220 * s, y, 440 * s, 14 * s};
++        ui_.fill(fbar, Colour{0, 0, 0, 160});
++        ui_.fill({fbar.x, fbar.y, fbar.w * fp, fbar.h}, theme::kAccent);
++        ui_.outline(fbar, theme::kEdge);
++        y += fbar.h + 10 * s;
++        ui_.text(trf("%d%%", int(fp * 100 + 0.5f)), cx, y, theme::kDim, s, Align::Centre);
++        y += ui_.textHeight(s) + 20 * s;
++        ui_.text(ui_.ellipsize(tr("Copying folder to a public folder, please wait..."), w - 80.f, s),
++                 cx, y, theme::kDim, s, Align::Centre);
++        y += ui_.textHeight(s) + 10 * s;
++        return res;
++    }
++#endif
++
+     if constexpr (kTouchPlatform) {
+         documentsSection(y, float(cx), float(w), s, bw, bh);
+     } else {
+diff --git a/src/render/ui_text_zh.inc b/src/render/ui_text_zh.inc
+index b5a7526..a394b21 100644
+--- a/src/render/ui_text_zh.inc
++++ b/src/render/ui_text_zh.inc
+@@ -81,6 +81,67 @@ inline const std::unordered_map<std::string_view, const char*>& table() {
+         {"Add cutscenes from", "添加过场动画："}, {"Get cutscenes (Gruntmods page)", "获取过场动画（Gruntmods 页面）"},
+         {"Download", "下载"}, {"Installing", "安装中"}, {"Installed", "已安装"},
+         {"Chinese UI", "中文界面"},
++        {"Copying folder to a public folder, please wait...", "正在将文件夹复制到公共目录，请稍候..."},
++        // Java-layer message (FolderBridge) shown verbatim: keep in table so the font subset covers its glyphs.
++        {"请先开启所有文件访问权限再重试", "请先开启所有文件访问权限再重试"},
++        // main menu (remaining)
++        {"Select mission", "选择任务"}, {"Movies", "影片"}, {"native rebuild", "原生重制"},
++        {"Campaign map", "战役地图"}, {"Campaign mission", "战役任务"},
++        // saves
++        {"This save cannot be loaded:", "此存档无法读取："},
++        {"No folder for save games.", "没有存档文件夹。"}, {"Empty slot.", "空存档位。"},
++        {"Save a running game from its Esc menu, or the campaign from the territory map.",
++         "在游戏中按 Esc 菜单保存，或在战役地图上保存。"},
++        {"not found", "未找到"},
++        // movies
++        {"The VQA files are looked up in:", "VQA 文件在以下位置查找："},
++        {"The data-folder page can add a Gruntmods cutscene installer (.exe).",
++         "数据文件夹页面可添加 Gruntmods 过场动画安装程序 (.exe)。"},
++        // briefing / mission setup
++        {"Briefing", "简报"}, {"MISSION BRIEFING", "任务简报"}, {"(No briefing text.)", "（无简报文字。）"},
++        {"No missions found.", "未找到任务。"}, {"(scroll for more)", "（滚动查看更多）"},
++        {"Play as", "扮演"}, {"Start mission", "开始任务"}, {"Your house", "你的家族"},
++        {"Opponents", "对手"}, {"Starting credits", "初始资金"}, {"Tech level", "科技等级"},
++        {"AI difficulty", "AI 难度"}, {"MCV only", "仅 MCV"}, {"Starting units", "初始单位"},
++        {"Unit movement", "单位移动"}, {"Starport retries", "星际港重试"},
++        {"Build on top row", "在顶栏建造"}, {"AI", "AI"}, {"Crates", "补给箱"}, {"Worms", "沙虫"},
++        {"Low", "低"}, {"Medium", "中"}, {"High", "高"}, {"Your colour", "你的颜色"},
++        {"Blue", "蓝色"}, {"Red", "红色"}, {"Green", "绿色"}, {"Purple", "紫色"},
++        {"Brown", "棕色"}, {"Gold", "金色"},
++        // options (remaining)
++        {"On + intro", "开 + 开场"}, {"Music volume", "音乐音量"}, {"Sound volume", "音效音量"},
++        {"Skirmish music", "遭遇战音乐"}, {"Original (one track)", "原版（单曲）"}, {"Shuffle", "随机"},
++        {"Not part of a preset", "不属于任何预设"},
++        // graphics presets
++        {"Needs the 3D art pack (a model pack)", "需要 3D 美术包（模型包）"},
++        {"Original sprites (no art pack)", "原版精灵（无美术包）"}, {"Realistic grade", "真实色调"},
++        {"Get the art pack", "获取美术包"}, {"Active", "启用"},
++        {"Settings and saves:", "设置与存档："}, {"Game data folder", "游戏数据文件夹"},
++        {"Change...", "更改..."}, {"Translation folder set", "翻译文件夹已设置"},
++        {"Translation folder...", "翻译文件夹..."}, {"Translation folder:", "翻译文件夹："},
++        {"Translation folder: none", "翻译文件夹：无"}, {"No translation folder", "无翻译文件夹"},
++        // data page (remaining)
++        {"Gruntmods installer (*.exe)", "Gruntmods 安装程序 (*.exe)"},
++        {"Dune 2000 CD image (*.iso, *.cue, *.bin)", "沙丘2000 CD 镜像 (*.iso, *.cue, *.bin)"},
++        {"SETUP.EXE on the CD", "光盘上的 SETUP.EXE"},
++        {"PS1 disc image (*.cue, *.bin)", "PS1 光盘镜像 (*.cue, *.bin)"},
++        {"PS1 disc image...", "PS1 光盘镜像..."}, {"No PS1 disc image", "无 PS1 光盘镜像"},
++        {"Game data:", "游戏数据："}, {"Cutscenes:", "过场动画："},
++        {"(found)", "（已找到）"}, {"nothing usable", "无可用内容"},
++        {"Current data folder:", "当前数据文件夹："}, {"Looked in:", "已查找："},
++        {"Cancelling...", "取消中..."},
++        {"No cutscenes yet: the Gruntmods installer has none, they are a separate download.",
++         "暂无过场动画：Gruntmods 安装程序中没有，需单独下载。"},
++        {"Nothing found in the OpenD2K folder yet (checked every few seconds).",
++         "OpenD2K 文件夹中暂未找到内容（每隔几秒检查一次）。"},
++        {"Unpack the original CD", "解包原版 CD"}, {"Use PS1 disc image", "使用 PS1 光盘镜像"},
++        {"Russian PS1 disc image set: voices and cutscenes for \"Russian (PS1)\"",
++         "已设置俄语 PS1 光盘镜像：语音与过场动画来自“俄语 (PS1)”"},
++        {"PS1 disc image set: its movies fill in for missing PC cutscenes",
++         "已设置 PS1 光盘镜像：其影片用于替代缺失的 PC 过场动画"},
++        // community / extended events
++        {"Gruntmods/community missions (extended event system: docs/extended-events.md)",
++         "Gruntmods/社区任务（扩展事件系统：docs/extended-events.md）"},
+     };
+     return t;
+ }
