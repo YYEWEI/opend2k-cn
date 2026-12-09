@@ -5,6 +5,9 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -27,6 +30,10 @@ jobs:
           git config user.email ci@example.com
           git config user.name CI
           git apply --verbose ../patchrepo/cn.patch
+
+      - name: Apply folder-bridge fix (Android data import)
+        working-directory: src
+        run: git apply --verbose ../patchrepo/cn-fix-folder-bridge.patch
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -111,3 +118,17 @@ jobs:
           name: OpenD2K-CN-APK
           path: out/*
           retention-days: 90
+
+      # The artifact needs an authenticated token to download; a release asset of a public repo does not,
+      # so the phone can always fetch the freshly built APK.
+      - name: Publish APK release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="ci-$(date -u +%Y%m%d-%H%M%S)"
+          NOTES="cn.patch $(sha256sum patchrepo/cn.patch | cut -c1-16) | app $(cat out/OpenD2K-CN.apk.sha256 | cut -c1-16) | commit ${GITHUB_SHA::8}"
+          gh release create "$TAG" out/OpenD2K-CN.apk out/OpenD2K-CN.apk.sha256 \
+            --title "OpenD2K-CN $TAG" --notes "$NOTES"
+          echo "published $TAG"
+          gh release view "$TAG" --json url,assets --jq '.url, (.assets[] | "\(.name) \(.size)")'

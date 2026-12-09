@@ -1,0 +1,240 @@
+--- a/android/app/src/main/java/org/opend2k/FolderBridge.java
++++ b/android/app/src/main/java/org/opend2k/FolderBridge.java
+@@ -4,7 +4,6 @@
+ import android.content.Context;
+ import android.content.Intent;
+ import android.net.Uri;
+-import android.os.Build;
+ import android.provider.DocumentsContract;
+ 
+ import java.io.File;
+@@ -19,6 +18,7 @@
+  */
+ public final class FolderBridge {
+     private static final int REQUEST_CODE = 4242;
++    private static final int kMaxDepth = 64;  // guards against a provider reporting a directory cycle
+     private static native void nativeOnFolder(long ctx, String path, String error);
+     private static native void nativeOnFolderProgress(long ctx, long done, long total, String current);
+ 
+@@ -30,15 +30,15 @@
+     public static void pick(final Activity act, final long ctx, final String destDir) {
+         activity = act;
+         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+-            try { intent.putExtra(DocumentsContract.EXTRA_INITIAL_URI, Uri.parse("/storage/emulated/0")); } catch (Exception ignored) {}
+-        }
++        // No EXTRA_INITIAL_URI: DocumentsUI only accepts a content:// document URI there; a file path makes it
++        // bail out before any result comes back, which looks like "the button does nothing".
+         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
++        pendingCtx = ctx; pendingDest = destDir;
+         try {
+             act.startActivityForResult(intent, REQUEST_CODE);
+-            pendingCtx = ctx; pendingDest = destDir;
+-        } catch (Exception e) {
+-            nativeOnFolder(ctx, "", "no file manager: " + e.getMessage());
++        } catch (Throwable e) {
++            pendingCtx = 0; pendingDest = null;
++            nativeOnFolder(ctx, "", "no file manager: " + e);
+         }
+     }
+ 
+@@ -47,38 +47,66 @@
+         if (requestCode != REQUEST_CODE) return false;
+         final long ctx = pendingCtx; final String dest = pendingDest;
+         pendingCtx = 0; pendingDest = null;
++        final Activity act = activity;
+         if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
+             nativeOnFolder(ctx, "", "cancelled"); return true;
+         }
++        if (act == null) { nativeOnFolder(ctx, "", "folder picker: no activity"); return true; }
+         final Uri tree = data.getData();
+-        try { activity.getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Exception ignored) {}
+-        final Context app = activity.getApplicationContext();
++        try { act.getContentResolver().takePersistableUriPermission(tree, Intent.FLAG_GRANT_READ_URI_PERMISSION); } catch (Throwable ignored) {}
++        final Context app = act.getApplicationContext();
+         new Thread(() -> {
+             try {
+                 String out = copyTree(app, tree, dest, ctx);
+                 nativeOnFolder(ctx, out, "");
+-            } catch (Exception e) {
+-                nativeOnFolder(ctx, "", e.getClass().getSimpleName() + ": " + e.getMessage());
++            } catch (Throwable t) {
++                // Throwable, not Exception: a StackOverflowError here used to kill this thread with no callback at
++                // all, so the native side waited forever (folderPending_ stuck, no error on screen).
++                nativeOnFolder(ctx, "", t.getClass().getSimpleName() + ": " + t.getMessage());
+             }
+         }, "opend2k-folder-copy").start();
+         return true;
+     }
+ 
+     private static String copyTree(Context ctx, Uri treeUri, String destDir, long nativeCtx) throws IOException {
+-        String rootName = displayName(ctx, treeUri);
+-        if (rootName == null || rootName.isEmpty()) rootName = "PickedData";
++        String rootName = safeName(displayName(ctx, treeUri));
+         File dest = new File(destDir, rootName);
+         if (!dest.exists() && !dest.mkdirs()) throw new IOException("cannot create " + dest);
+         long[] counter = new long[]{0};
+-        copyNode(ctx, treeUri, dest, nativeCtx, counter);
+-        if (new File(dest, "data").isDirectory()) return dest.getAbsolutePath();
+-        File[] kids = dest.listFiles();
+-        if (kids != null) for (File k : kids) if (k.isDirectory() && new File(k, "data").isDirectory()) return k.getAbsolutePath();
++        // The document id of the picked folder comes from getTreeDocumentId(); the ids of its children are their
++        // own COLUMN_DOCUMENT_ID (see copyNode).
++        copyNode(ctx, treeUri, DocumentsContract.getTreeDocumentId(treeUri), dest, nativeCtx, counter, 0);
++        // Accept the picked folder itself ("data" chosen directly), a data folder inside it, or one level below
++        // (the player picked the folder above "Dune 2000").
++        final String found = findDataDir(dest, 2);
++        if (found != null) return found;
+         throw new IOException("no Dune 2000/data folder in the picked folder");
+     }
+ 
+-    private static void copyNode(Context ctx, Uri dirUri, File outDir, long nativeCtx, long[] counter) throws IOException {
+-        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(dirUri, DocumentsContract.getTreeDocumentId(dirUri));
++    private static String findDataDir(File dir, int depth) {
++        if (isDataDir(dir)) return dir.getAbsolutePath();
++        if (depth <= 0) return null;
++        File[] kids = dir.listFiles();
++        if (kids == null) return null;
++        for (File k : kids) {
++            if (!k.isDirectory()) continue;
++            final String d = findDataDir(k, depth - 1);
++            if (d != null) return d;
++        }
++        return null;
++    }
++
++    /** Same test as platform/data_dir.cpp isDataDir: DATA.R16 plus bin/Templates.bin. */
++    private static boolean isDataDir(File dir) {
++        return new File(dir, "DATA.R16").isFile() && new File(new File(dir, "bin"), "Templates.bin").isFile();
++    }
++
++    private static void copyNode(Context ctx, Uri treeUri, String dirId, File outDir, long nativeCtx, long[] counter,
++                                 int depth) throws IOException {
++        if (depth > kMaxDepth) throw new IOException("folder tree too deep: " + outDir);
++        // dirId must be THIS directory's document id. getTreeDocumentId() always returns the picked root, so
++        // passing it here made every level list the root again (endless recursion, no file ever copied).
++        Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, dirId);
+         android.database.Cursor c = ctx.getContentResolver().query(childrenUri,
+                 new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                              DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+@@ -90,11 +118,11 @@
+                 String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
+                 long size = c.getLong(3);
+                 if (name == null || name.equals(".") || name.equals("..")) continue;
+-                Uri child = DocumentsContract.buildDocumentUriUsingTree(dirUri, id);
++                Uri child = DocumentsContract.buildDocumentUriUsingTree(treeUri, id);
+                 File target = new File(outDir, name);
+                 if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                     if (!target.exists() && !target.mkdirs()) throw new IOException("cannot create " + target);
+-                    copyNode(ctx, child, target, nativeCtx, counter);
++                    copyNode(ctx, treeUri, id, target, nativeCtx, counter, depth + 1);
+                 } else copyFile(ctx, child, target, nativeCtx, counter, size);
+             }
+         } finally { c.close(); }
+@@ -104,14 +132,42 @@
+         try (InputStream in = ctx.getContentResolver().openInputStream(src); OutputStream os = new FileOutputStream(dst)) {
+             if (in == null) throw new IOException("cannot read " + src);
+             byte[] buf = new byte[256 * 1024]; int n;
+-            while ((n = in.read(buf)) > 0) { os.write(buf, 0, n); counter[0] += n; nativeOnFolderProgress(nativeCtx, counter[0], size > 0 ? size : counter[0], dst.getName()); }
++            long before = counter[0];
++            while ((n = in.read(buf)) > 0) {
++                os.write(buf, 0, n); counter[0] += n;
++                nativeOnFolderProgress(nativeCtx, counter[0], before + Math.max(size, counter[0] - before), dst.getName());
++            }
+         }
+     }
+ 
+     private static String displayName(Context ctx, Uri uri) {
+-        android.database.Cursor c = ctx.getContentResolver().query(uri,
+-                new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null);
+-        if (c == null) return null;
+-        try { return c.moveToFirst() ? c.getString(0) : null; } finally { c.close(); }
++        try {
++            android.database.Cursor c = ctx.getContentResolver().query(uri,
++                    new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null);
++            if (c != null) {
++                try { if (c.moveToFirst()) return c.getString(0); } finally { c.close(); }
++            }
++        } catch (Throwable ignored) {}
++        // A tree URI answers with a *root* cursor on several providers (no display_name column), so fall back to
++        // the document id: "primary:Dune 2000" -> "Dune 2000", "primary:" -> "PickedData".
++        try {
++            String id = DocumentsContract.getTreeDocumentId(uri);
++            int colon = id.indexOf(':');
++            return colon >= 0 ? id.substring(colon + 1) : id;
++        } catch (Throwable ignored) { return null; }
++    }
++
++    /** One path segment: drop separators, characters the file system refuses, and a leading "." (".."). */
++    private static String safeName(String name) {
++        if (name == null) return "PickedData";
++        StringBuilder b = new StringBuilder(name.length());
++        for (int i = 0; i < name.length(); i++) {
++            char ch = name.charAt(i);
++            b.append(ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' || ch == '<' ||
++                     ch == '>' || ch == '|' || ch < 0x20 ? '_' : ch);
++        }
++        String s = b.toString().trim();
++        while (s.startsWith(".")) s = s.substring(1);
++        return s.isEmpty() ? "PickedData" : s;
+     }
+ }
+--- a/src/platform/folder_picker_android.cpp
++++ b/src/platform/folder_picker_android.cpp
+@@ -43,6 +43,14 @@
+     return cls;
+ }
+ 
++// Publishes the result for a failure that happens before Java can call us back, so done() eventually turns
++// true: Menu::requestFolder() sets folderPending_ before pick() and only clears it when consume() runs.
++void failPending(Pending* p, const char* why) {
++    if (!p) return;
++    p->error = why;
++    p->done.store(true);
++}
++
+ }  // namespace
+ 
+ bool available() {
+@@ -52,17 +60,21 @@
+ 
+ void pick(const std::string& destDir) {
+     if (gPending.load()) return;
++    auto* p = new Pending();
++    gPending.store(p);  // published first: every early return below must still finish this result
+     JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+     jclass cls = env ? bridgeClass(env) : nullptr;
+-    jmethodID m = cls ? env->GetStaticMethodID(cls, "pick", "(Landroid/app/Activity;JLjava/lang/String;)V") : nullptr;
+-    if (!m) { if (env && env->ExceptionCheck()) env->ExceptionClear(); return; }
+-    auto* p = new Pending();
+-    gPending.store(p);
++    jmethodID m = nullptr;
++    if (cls) {
++        m = env->GetStaticMethodID(cls, "pick", "(Landroid/app/Activity;JLjava/lang/String;)V");
++        if (env->ExceptionCheck()) { env->ExceptionClear(); m = nullptr; }
++    }
++    if (!m) { failPending(p, "folder picker bridge unavailable"); return; }
+     jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+     jstring dest = env->NewStringUTF(destDir.c_str());
+     env->CallStaticVoidMethod(cls, m, activity, jlong(reinterpret_cast<std::intptr_t>(p)), dest);
+-    if (env->ExceptionCheck()) { env->ExceptionClear(); p->error = "folder picker exception"; p->done.store(true); }
+-    env->DeleteLocalRef(dest);
++    if (env->ExceptionCheck()) { env->ExceptionClear(); failPending(p, "folder picker exception"); }
++    if (dest) env->DeleteLocalRef(dest);
+     if (activity) env->DeleteLocalRef(activity);
+ }
+ 
+@@ -92,7 +104,12 @@
+ 
+ JNIEXPORT void JNICALL Java_org_opend2k_FolderBridge_nativeOnFolderProgress(JNIEnv* env, jclass, jlong ctx, jlong done, jlong total, jstring) {
+     auto* p = reinterpret_cast<d2k::platform::folderpicker::Pending*>(static_cast<std::intptr_t>(ctx));
+-    if (p && total > 0) p->progress.store(float(done) / float(total));
++    if (!p || total <= 0) return;
++    // done is the cumulative byte count while total is one file's size, so clamp instead of storing >1.
++    float f = float(done) / float(total);
++    if (f < 0.f) f = 0.f;
++    if (f > 1.f) f = 1.f;
++    p->progress.store(f);
+ }
+ 
+ }  // extern "C"
