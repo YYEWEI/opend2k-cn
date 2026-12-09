@@ -31,10 +31,6 @@ jobs:
           git config user.name CI
           git apply --verbose ../patchrepo/cn.patch
 
-      - name: Apply folder-bridge fix (Android data import)
-        working-directory: src
-        run: git apply --verbose ../patchrepo/cn-fix-folder-bridge.patch
-
       - name: Apply i18n + public data folder + copy progress
         working-directory: src
         run: git apply --verbose ../patchrepo/cn-i18n-publicdir-progress.patch
