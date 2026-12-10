@@ -35,6 +35,10 @@ jobs:
         working-directory: src
         run: git apply --verbose ../patchrepo/cn-i18n-publicdir-progress.patch
 
+      - name: Apply full Simplified Chinese UI coverage
+        working-directory: src
+        run: git apply --verbose ../patchrepo/cn-zh-full.patch
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
